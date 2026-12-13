@@ -1,0 +1,84 @@
+Bootstrap: docker
+From: python:3.11-slim-bookworm
+
+%labels
+    Description HyperWave with pocoMC, ml4gw and CUDA-enabled PyTorch
+
+# Build from the HyperWave repository root containing these files.
+# Save the supplied pyproject as pyproject.toml in that checkout first.
+%files
+    pyproject.toml /opt/hyperwave/pyproject.toml
+    README.md /opt/hyperwave/README.md
+    LICENSE /opt/hyperwave/LICENSE
+    src /opt/hyperwave/src
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential gfortran git ca-certificates pkg-config \
+        libgomp1 libfftw3-double3 libhdf5-dev libopenblas-dev
+    rm -rf /var/lib/apt/lists/*
+
+    python -m venv /opt/venv
+    export PATH=/opt/venv/bin:$PATH
+    python -m pip install --no-cache-dir --upgrade pip setuptools wheel
+
+    # CUDA 12.1 wheels also run on CPU without an NVIDIA GPU.
+    python -m pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cu121 'torch==2.5.1' 'torchaudio==2.5.1'
+    # Keep later dependency resolution from replacing the CUDA build.
+    printf 'torch==2.5.1+cu121\ntorchaudio==2.5.1+cu121\n' > /opt/constraints.txt
+    python -m pip install --no-cache-dir -c /opt/constraints.txt \
+        '/opt/hyperwave[flows,ml4gw,plot,factorized]' \
+        'ml4gw==0.7.12' 'pocomc==1.2.6' ipykernel
+    python -m pip check
+    python -m pip freeze > /opt/requirements-resolved.txt
+
+%environment
+    export PATH=/opt/venv/bin:$PATH
+    export VIRTUAL_ENV=/opt/venv
+    export PYTHONNOUSERSITE=1
+    export MPLBACKEND=Agg
+    # Avoid BLAS oversubscription when using sampler worker processes.
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export MKL_NUM_THREADS=1
+
+%test
+    /opt/venv/bin/python -m pip check
+    /opt/venv/bin/python - <<'PYTEST'
+import importlib
+import torch
+from importlib.metadata import version
+for module in ('hyperwave', 'pocomc', 'ml4gw', 'lal', 'lalsimulation',
+               'gwpy', 'bilby', 'eryn', 'healpy'):
+    importlib.import_module(module)
+    print('Imported:', module)
+for package in ('torch', 'pocomc', 'ml4gw', 'hyperwave'):
+    print(package, version(package))
+assert torch.isfinite(torch.fft.rfft(torch.randn(2048))).all()
+# Builds need no GPU; test CUDA separately inside a GPU allocation.
+PYTEST
+
+%runscript
+    exec /opt/venv/bin/python "$@"
+
+%help
+    Build from the HyperWave repository root:
+        apptainer build --fakeroot hyperwave_msi.sif hyperwave_msi.def
+    CPU execution:
+        apptainer exec --cleanenv hyperwave_msi.sif python your_script.py
+    NVIDIA GPU execution (inside a GPU allocation):
+        apptainer exec --cleanenv --nv hyperwave_msi.sif python your_script.py
+    Bind data directories explicitly if needed:
+        apptainer exec --cleanenv --bind /scratch.global:/scratch.global \
+            hyperwave_msi.sif python your_script.py
+    Installed HyperWave is a snapshot of src at build time; rebuild after edits.
+    Optional JAX/BlackJAX, CuPy and LISA extras are not installed.
+    Resolved package versions: /opt/requirements-resolved.txt
+    Fakeroot availability depends on the build host configuration. If it is
+    unavailable on MSI, build on another Linux x86_64 host with Apptainer
+    and appropriate privileges, then copy the SIF to MSI.
+

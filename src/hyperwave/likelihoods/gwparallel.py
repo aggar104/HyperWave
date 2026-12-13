@@ -47,10 +47,31 @@ class GWLikelihoods(BaseLikelihood):
         hyperbolic_time_k_bg=64,
         hyperbolic_time_chunk=256,
         include_norm=False,
+        tailed_frequencies=None,
     ):
         """
         Parameters
         ----------
+        tailed_frequencies : sequence, bool array, or dict, optional
+            Frequency intervals in Hz (inclusive endpoints), or a boolean mask
+            of shape (len(f),), shared across detectors. Only selected bins
+            use the hyperbolic density; other bins use a normalized Gaussian.
+            None preserves the original all-hyperbolic behavior; [] means
+            all-Gaussian. Overlapping intervals are combined by union.
+            A dict maps detector names to intervals/masks, e.g.
+            {"H1": [(30, 80)], "L1": []}. Omitted detectors are Gaussian;
+            a detector value of None selects its full band. With shared shape
+            parameters, the joint hyperbolic dimension at each bin is twice
+            the number of selected detectors; other detectors are Gaussian.
+            With shape_per_detector=True, selected detectors remain independent.
+            Common masks support calibration variants. Detector-specific masks
+            currently support only hyperbolic and hyperbolic_classic, without
+            calibration marginalization/sampling or time marginalization.
+            Segment boundaries and noise-parameter layout remain unchanged;
+            shape parameters in segments with no selected bins are unused.
+            Gaussian terms in this mixed density always include normalization,
+            regardless of include_norm (which controls standalone Gaussian
+            methods). Use include_norm=True when comparing Gaussian evidences.
         shape_per_detector : bool, default False
             If True, the hyperbolic shape parameters α and δ (or α and the
             ratio δ/α) are sampled *per detector* rather than shared across
@@ -159,6 +180,34 @@ class GWLikelihoods(BaseLikelihood):
         self.yy_noise = -0.5 * self._get_yy_noise()
 
         self._segi, self._Nd, self._fb = self._build_segments(self._f, self._nsegs)
+        self._tailed_frequencies_enabled = tailed_frequencies is not None
+        self._detector_tail_masks = None
+        self._detector_tail_groups = []
+        if isinstance(tailed_frequencies, dict):
+            unknown = set(tailed_frequencies) - set(self.ifos)
+            if unknown:
+                raise ValueError(f"Unknown detectors in tailed_frequencies: {sorted(unknown)}")
+            self._detector_tail_masks = np.stack([
+                self._parse_tailed_frequencies(tailed_frequencies.get(ifo, []))
+                for ifo in self.ifos
+            ])
+            # Group bins by selected detector subset within each original segment.
+            for i, si in enumerate(self._segi):
+                for pattern in np.unique(self._detector_tail_masks[:, si].T, axis=0):
+                    selected = np.flatnonzero(pattern)
+                    bins = si[np.all(self._detector_tail_masks[:, si].T == pattern, axis=1)]
+                    if selected.size:
+                        self._detector_tail_groups.append((i, selected, bins))
+            tail_mask = self._detector_tail_masks.any(axis=0)
+        else:
+            tail_mask = self._parse_tailed_frequencies(tailed_frequencies)
+        self._tail_segi = [si[tail_mask[si]] for si in self._segi]
+        self._gaussian_indices = np.flatnonzero(~tail_mask)
+        if self._tailed_frequencies_enabled and time_marginalization:
+            raise NotImplementedError(
+                "tailed_frequencies does not yet support time marginalization; "
+                "sample geocent_time explicitly."
+            )
         seg_of_freq = np.empty(self._f.size, dtype=np.int64)
         for seg_idx, si in enumerate(self._segi):
             seg_of_freq[si] = seg_idx
@@ -241,6 +290,72 @@ class GWLikelihoods(BaseLikelihood):
                     "time_marginalization=True (fix it in static_parameters or "
                     "rely on template.trigger_time as time_reference)."
                 )
+
+    def _hyperbolic_detector_tails(self, theta, classic):
+        """Mixed density retaining detector residuals until after mask selection."""
+        theta = self._ensure_2d(theta)
+        yy = self._get_yy_per_ifo(theta[:, :self._wfdims])
+        self.yy_pd = yy
+        masks = self._detector_tail_masks
+        ll = self.xp.zeros(theta.shape[0])
+        for detector in range(self._nchannels):
+            gi = np.flatnonzero(~masks[detector])
+            ll += (-0.5 * self.xp.sum(yy[:, detector, gi].real, axis=-1)
+                   - len(gi) * np.log(2.0 * np.pi))
+        alpha = self._backend.asarray(self._alpha_columns(theta))
+        tail = self._backend.asarray(self._tail_columns(theta))
+        for segment, detectors, bins in self._detector_tail_groups:
+            groups = [[int(d)] for d in detectors] if self._shape_per_detector else [detectors]
+            for group in groups:
+                if self._shape_per_detector:
+                    a = alpha[:, segment, group[0]]
+                    t = tail[:, segment, group[0]]
+                else:
+                    a = alpha[:, segment if self._ddims else 0]
+                    t = tail[:, segment]
+                delta = t if classic else a * t
+                d = 2 * len(group)
+                lam = (d + 1) / 2
+                c0 = (1 - d) / 2 * np.log(2.0 * np.pi)
+                residual = self.xp.maximum(yy[:, group, :][:, :, bins].real.sum(axis=1), 0.)
+                delta_b = delta[:, None]
+                quad = self.xp.sum(
+                    residual / self.xp.maximum(
+                        self.xp.sqrt(delta_b**2 + residual) + delta_b, 1e-300), axis=-1)
+                norm = (lam * self.xp.log(a / delta) + c0
+                        - self.xp.log(2 * a) - self._backend.log_kve(lam, a * delta))
+                ll += len(bins) * norm - a * quad
+        return self._finish(ll)
+
+    def _parse_tailed_frequencies(self, bands):
+        """Validate common Hz intervals / a Boolean frequency mask on the host."""
+        if bands is None:
+            return np.ones(self._f.size, dtype=bool)
+        arr = np.asarray(bands)
+        if arr.dtype.kind == "b":
+            if arr.shape != self._f.shape:
+                raise ValueError("Boolean tailed_frequencies must have shape (len(f),).")
+            return arr.copy()
+        if arr.shape == (0,):
+            return np.zeros(self._f.size, dtype=bool)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError("tailed_frequencies must be [(low, high), ...] in Hz or a Boolean mask.")
+        arr = np.asarray(arr, dtype=float)
+        if not np.all(np.isfinite(arr)) or np.any(arr[:, 0] > arr[:, 1]):
+            raise ValueError("Tailed frequency bounds must be finite with low <= high.")
+        mask = np.zeros(self._f.size, dtype=bool)
+        for low, high in arr:
+            mask |= (self._f >= low) & (self._f <= high)
+        return mask
+
+    def _gaussian_outside_tails(self, yy, per_detector=False):
+        """Normalized Gaussian contribution outside tails; frequency axis last."""
+        gi = self._gaussian_indices
+        if per_detector:
+            return (-0.5 * self.xp.sum(self.xp.real(yy[..., gi]), axis=(-2, -1))
+                    - len(gi) * self._nchannels * np.log(2.0 * np.pi))
+        return (-0.5 * self.xp.sum(self.xp.real(yy[..., gi]), axis=-1)
+                - len(gi) * self._nchannels * np.log(2.0 * np.pi))
 
     @property
     def gaussian_log_norm(self) -> float:
@@ -482,6 +597,11 @@ class GWLikelihoods(BaseLikelihood):
 
     def _hyperbolic_timemarg_inputs(self, theta, classic: bool):
         """Prepare time-independent ``(a_k, b_k, alpha_f, delta2_f, const)`` for hyperbolic TM."""
+        if self._tailed_frequencies_enabled:
+            raise NotImplementedError(
+                "tailed_frequencies does not yet support hyperbolic time "
+                "marginalization or time reconstruction; sample geocent_time explicitly."
+            )
         xp = self.xp
         signal = self._signals_batch(theta[:, : self._wfdims])  # (N, n_ifo, n_freq)
         four_df = 4.0 * self.df
@@ -783,10 +903,17 @@ class GWLikelihoods(BaseLikelihood):
 
     def _hyperbolic_kernel(self, theta, yy, classic=False):
         """Per-segment hyperbolic log-likelihood for ``yy`` of shape ``(N, K, n_freq)``."""
+        if self._detector_tail_masks is not None:
+            raise NotImplementedError(
+                "Detector-specific tailed_frequencies do not yet support "
+                "calibration variants; use hyperbolic or hyperbolic_classic."
+            )
         alpha = self._backend.asarray(self._alpha_columns(theta))
         tail = self._backend.asarray(theta[:, self._hdims :])  # ratio (classic=False) or delta
         ll = self.xp.zeros(yy.shape[:2])
-        for i, si in enumerate(self._segi):
+        for i, si in enumerate(self._tail_segi):
+            if len(si) == 0:
+                continue
             alpha_i = alpha[:, i] if self._ddims else alpha[:, 0]
             delta_i = tail[:, i] if classic else alpha_i * tail[:, i]
             alpha_delta_i = alpha_i * delta_i
@@ -800,8 +927,8 @@ class GWLikelihoods(BaseLikelihood):
             )
             term_lambda = self._lam * self.xp.log(alpha_i / delta_i)
             term_rest = self._C0 - self.xp.log(2.0 * alpha_i) - log_kve
-            ll = ll + self._Nd[i] * (term_lambda + term_rest)[:, None] - alpha_i[:, None] * term_quad
-        return ll
+            ll = ll + len(si) * (term_lambda + term_rest)[:, None] - alpha_i[:, None] * term_quad
+        return ll + self._gaussian_outside_tails(yy)
 
     def whittle_calmarg(self, theta):
         """Calibration-marginalized per-segment whittle log-likelihood.
@@ -1109,7 +1236,9 @@ class GWLikelihoods(BaseLikelihood):
         self.yy_pd = self._get_yy_per_ifo(p=theta[:, : self._wfdims])  # (N, n_ifo, n_freq)
 
         likelihood = self.xp.zeros((theta.shape[0], len(self._segi)))
-        for i, si in enumerate(self._segi):
+        for i, si in enumerate(self._tail_segi):
+            if len(si) == 0:
+                continue
             alpha_i = alpha[:, i, :]                       # (N, n_ifo)
             delta_i = tail[:, i, :] if classic else alpha_i * tail[:, i, :]
             alpha_delta_i = alpha_i * delta_i              # (N, n_ifo)
@@ -1125,11 +1254,12 @@ class GWLikelihoods(BaseLikelihood):
             term_lambda = self._lam_pd * self.xp.log(alpha_i / delta_i)        # (N, n_ifo)
             term_rest = self._C0_pd - self.xp.log(2.0 * alpha_i) - log_kve     # (N, n_ifo)
 
-            ll_seg = self._Nd[i] * (term_lambda + term_rest) - alpha_i * term_quad
+            ll_seg = len(si) * (term_lambda + term_rest) - alpha_i * term_quad
             likelihood[:, i] = self.xp.sum(ll_seg, axis=-1)  # sum over ifo
 
         likelihood = self.xp.nan_to_num(
-            self.xp.sum(likelihood, axis=-1),
+            self.xp.sum(likelihood, axis=-1)
+            + self._gaussian_outside_tails(self.yy_pd, per_detector=True),
             copy=True,
             nan=self._inf,
             posinf=self._inf,
@@ -1140,6 +1270,8 @@ class GWLikelihoods(BaseLikelihood):
     def hyperbolic(self, theta):
         if self._time_marginalization:
             return self.hyperbolic_timemarg(theta)
+        if self._detector_tail_masks is not None:
+            return self._hyperbolic_detector_tails(theta, classic=False)
         if self._shape_per_detector:
             return self._hyperbolic_per_detector(theta, classic=False)
         theta = self._ensure_2d(theta)
@@ -1148,7 +1280,9 @@ class GWLikelihoods(BaseLikelihood):
         self.yy = self._get_yy(p=theta[:, : self._wfdims])
 
         likelihood = self.xp.zeros((theta.shape[0], len(self._segi)))
-        for i, si in enumerate(self._segi):
+        for i, si in enumerate(self._tail_segi):
+            if len(si) == 0:
+                continue
             alpha_i = alpha[:, i] if self._ddims else alpha[:, 0]
             ratio_i = ratio[:, i]
             delta_i = alpha_i * ratio_i
@@ -1164,10 +1298,11 @@ class GWLikelihoods(BaseLikelihood):
             term_lambda = self._lam * self.xp.log(alpha_i / delta_i)
             term_rest = self._C0 - self.xp.log(2.0 * alpha_i) - log_kve
 
-            likelihood[:, i] = self._Nd[i] * (term_lambda + term_rest) - alpha_i * term_quad
+            likelihood[:, i] = len(si) * (term_lambda + term_rest) - alpha_i * term_quad
 
         likelihood = self.xp.nan_to_num(
-            self.xp.sum(likelihood, axis=-1),
+            self.xp.sum(likelihood, axis=-1)
+            + self._gaussian_outside_tails(self.yy),
             copy=True,
             nan=self._inf,
             posinf=self._inf,
@@ -1178,6 +1313,8 @@ class GWLikelihoods(BaseLikelihood):
     def hyperbolic_classic(self, theta):
         if self._time_marginalization:
             return self.hyperbolic_classic_timemarg(theta)
+        if self._detector_tail_masks is not None:
+            return self._hyperbolic_detector_tails(theta, classic=True)
         if self._shape_per_detector:
             return self._hyperbolic_per_detector(theta, classic=True)
         theta = self._ensure_2d(theta)
@@ -1186,7 +1323,9 @@ class GWLikelihoods(BaseLikelihood):
         self.yy = self._get_yy(p=theta[:, : self._wfdims])
 
         likelihood = self.xp.zeros((theta.shape[0], len(self._segi)))
-        for i, si in enumerate(self._segi):
+        for i, si in enumerate(self._tail_segi):
+            if len(si) == 0:
+                continue
             alpha_i = alpha[:, i] if self._ddims else alpha[:, 0]
             delta_i = delta[:, i]
             alpha_delta_i = alpha_i * delta_i
@@ -1201,10 +1340,11 @@ class GWLikelihoods(BaseLikelihood):
             term_lambda = self._lam * self.xp.log(alpha_i / delta_i)
             term_rest = self._C0 - self.xp.log(2.0 * alpha_i) - log_kve
 
-            likelihood[:, i] = self._Nd[i] * (term_lambda + term_rest) - alpha_i * term_quad
+            likelihood[:, i] = len(si) * (term_lambda + term_rest) - alpha_i * term_quad
 
         likelihood = self.xp.nan_to_num(
-            self.xp.sum(likelihood, axis=-1),
+            self.xp.sum(likelihood, axis=-1)
+            + self._gaussian_outside_tails(self.yy),
             copy=True,
             nan=self._inf,
             posinf=self._inf,
